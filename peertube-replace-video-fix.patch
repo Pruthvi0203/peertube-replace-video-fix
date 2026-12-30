@@ -1,0 +1,229 @@
+From 91469d25472fbb8a0addccebf8240a8ec4a14360 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 04:54:30 +0000
+Subject: [PATCH] Fix video loss when replacing a video file fails
+
+The old files were removed before generating the thumbnails of the new
+one. If the new file could not be decoded, the error handler then also
+removed it, although it was already referenced by the database: the video
+had no file anymore.
+
+Generate thumbnails before removing the current files, even if the video
+has a custom thumbnail, and keep the new file once it is saved in the
+database.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ packages/tests/src/api/videos/video-source.ts | 62 ++++++++++++++++++-
+ server/core/controllers/api/videos/source.ts  | 47 ++++++++++++--
+ 2 files changed, 104 insertions(+), 5 deletions(-)
+
+diff --git a/packages/tests/src/api/videos/video-source.ts b/packages/tests/src/api/videos/video-source.ts
+index 5830bff..6d41142 100644
+--- a/packages/tests/src/api/videos/video-source.ts
++++ b/packages/tests/src/api/videos/video-source.ts
+@@ -1,7 +1,7 @@
+ /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
+ import { getAllFiles } from '@peertube/peertube-core-utils'
+ import { HttpStatusCode, VideoInclude, VideoPrivacy, VideoResolution } from '@peertube/peertube-models'
+-import { areMockObjectStorageTestsDisabled } from '@peertube/peertube-node-utils'
++import { areMockObjectStorageTestsDisabled, buildAbsoluteFixturePath, buildUUID } from '@peertube/peertube-node-utils'
+ import {
+   ObjectStorageCommand,
+   PeerTubeServer,
+@@ -19,6 +19,10 @@ import { checkDirectoryIsEmpty } from '@tests/shared/directories.js'
+ import { FIXTURE_URLS } from '@tests/shared/fixture-urls.js'
+ import { checkSourceFile } from '@tests/shared/videos.js'
+ import { expect } from 'chai'
++import { readFile, writeFile } from 'fs/promises'
++import { remove } from 'fs-extra/esm'
++import { tmpdir } from 'os'
++import { join } from 'path'
+ 
+ describe('Test video source management', function () {
+   let servers: PeerTubeServer[] = []
+@@ -234,6 +238,62 @@ describe('Test video source management', function () {
+         }
+       })
+ 
++      for (
++        const { name, thumbnailfile } of [
++          { name: 'generated thumbnail', thumbnailfile: undefined },
++          { name: 'custom thumbnail', thumbnailfile: 'custom-thumbnail-input.jpg' }
++        ]
++      ) {
++        it(`Should keep the current video file if the new one cannot be decoded (${name})`, async function () {
++          this.timeout(120000)
++
++          const { uuid } = await servers[0].videos.upload({
++            attributes: { name: 'undecodable replacement', fixture: 'video_short_720p.mp4', thumbnailfile }
++          })
++          await waitJobs(servers)
++
++          const before = await servers[0].videos.get({ id: uuid })
++          const webVideosCount = await servers[0].servers.countFiles('web-videos')
++          const thumbnailsCount = await servers[0].servers.countFiles('thumbnails')
++
++          // Valid container header, but without the video frames
++          const content = await readFile(buildAbsoluteFixturePath('video_short_360p.mp4'))
++          const fixture = join(tmpdir(), `truncated-${buildUUID()}.mp4`)
++          await writeFile(fixture, content.subarray(0, content.indexOf('mdat') + 50))
++
++          // Don't check the status code: the HTTP client retries the request on error, but the rejected upload doesn't exist anymore
++          let rejected = false
++
++          try {
++            await servers[0].videos.replaceSourceFile({ videoId: uuid, fixture })
++          } catch {
++            rejected = true
++          } finally {
++            await remove(fixture)
++          }
++
++          expect(rejected, 'replacement rejected').to.be.true
++
++          await waitJobs(servers)
++
++          const after = await servers[0].videos.get({ id: uuid })
++          expect(after.state.id).to.equal(before.state.id)
++          expect(after.inputFileUpdatedAt).to.be.null
++          expect(getAllFiles(after).map(f => f.fileUrl)).to.deep.equal(getAllFiles(before).map(f => f.fileUrl))
++          expect(after.thumbnails.map(t => t.fileUrl)).to.have.members(before.thumbnails.map(t => t.fileUrl))
++
++          for (const { fileUrl } of [ ...getAllFiles(after), ...after.thumbnails ]) {
++            await makeRawRequest({ url: fileUrl, expectedStatus: HttpStatusCode.OK_200 })
++          }
++
++          expect(await servers[0].servers.countFiles('web-videos')).to.equal(webVideosCount)
++          expect(await servers[0].servers.countFiles('thumbnails')).to.equal(thumbnailsCount)
++
++          await servers[0].videos.remove({ id: uuid })
++          await waitJobs(servers)
++        })
++      }
++
+       it('Should not have kept original video file', async function () {
+         await checkDirectoryIsEmpty(servers[0], 'original-video-files')
+       })
+diff --git a/server/core/controllers/api/videos/source.ts b/server/core/controllers/api/videos/source.ts
+index e8ba6e3..c7a8bd8 100644
+--- a/server/core/controllers/api/videos/source.ts
++++ b/server/core/controllers/api/videos/source.ts
+@@ -6,7 +6,7 @@ import { auditLog, buildVideoSourceAuditEntity, getAuditActorFromRes } from '@se
+ import { buildNonDuplicatedVideoAutomaticTagsJob } from '@server/lib/automatic-tags/automatic-tags.js'
+ import { CreateJobOptions, CreateJobTypeAndPayload, JobQueue } from '@server/lib/job-queue/index.js'
+ import { Hooks } from '@server/lib/plugins/hooks.js'
+-import { regenerateLocalVideoThumbnailsFromVideoIfNeeded } from '@server/lib/thumbnail.js'
++import { createLocalVideoThumbnailsFromVideo } from '@server/lib/thumbnail.js'
+ import { regenerateTranscriptionTaskIfNeeded } from '@server/lib/transcription/video-transcription.js'
+ import { cleanupUploadXAndEndSession, getUploadXFileInput, setupUploadResumableRoutes, videoUploadx } from '@server/lib/uploadx.js'
+ import { autoBlacklistVideoIfNeeded } from '@server/lib/video-blacklist.js'
+@@ -18,6 +18,7 @@ import { openapiOperationDoc } from '@server/middlewares/doc.js'
+ import { VideoChannelActivityModel } from '@server/models/video/video-channel-activity.js'
+ import { VideoModel } from '@server/models/video/video.js'
+ import { MStreamingPlaylistFiles, MVideo, MVideoFile, MVideoFileInfoHash, MVideoFull } from '@server/types/models/index.js'
++import { MThumbnail } from '@server/types/models/video/thumbnail.js'
+ import express from 'express'
+ import { createLogger } from '../../../helpers/logger.js'
+ import {
+@@ -119,6 +120,7 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+ 
+   let videoFileMutexReleaser: () => void
+   let rollbackLocalFile: () => Promise<void>
++  let unsavedThumbnails: MThumbnail[] = []
+ 
+   try {
+     const videoFile = await buildNewFile({
+@@ -139,12 +141,21 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+     // If a later step fails, remove the file we just stored instead of leaving it orphaned
+     rollbackLocalFile = rollback
+ 
++    // Generate thumbnails before removing the current files: it fails if the new video file cannot be decoded
++    // So also do it if the video has a custom thumbnail, even if we won't use them
++    unsavedThumbnails = await createLocalVideoThumbnailsFromVideo({
++      video: res.locals.videoFull,
++      videoFile,
++      fileInput: localPath ?? ffmpegInput,
++      ffprobe: res.locals.ffprobe
++    })
++
+     let oldWebVideoFiles: MVideoFile[] = []
+     let oldStreamingPlaylists: MStreamingPlaylistFiles[] = []
+ 
+     const inputFileUpdatedAt = new Date()
+ 
+-    const video = await retryTransactionWrapper(() => {
++    const { video, thumbnailsSaved } = await retryTransactionWrapper(() => {
+       return runTransaction(async transaction => {
+         const video = await VideoModel.loadFull(res.locals.videoFull.id, transaction)
+ 
+@@ -172,6 +183,18 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+         video.aspectRatio = buildAspectRatio({ width: videoFile.width, height: videoFile.height })
+         await video.save({ transaction })
+ 
++        // Keep custom thumbnails set by the user
++        const thumbnailsSaved = video.Thumbnails.every(t => t.automaticallyGenerated !== false)
++
++        if (thumbnailsSaved) {
++          // The instances may have been saved by a rolled back attempt
++          for (const thumbnail of unsavedThumbnails) {
++            thumbnail.isNewRecord = true
++          }
++
++          await video.replaceAndSaveThumbnails(unsavedThumbnails, transaction)
++        }
++
+         await autoBlacklistVideoIfNeeded({
+           video,
+           user,
+@@ -191,10 +214,14 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+           transaction
+         })
+ 
+-        return video
++        return { video, thumbnailsSaved }
+       })
+     })
+ 
++    // The new file is in the database and replaces the old ones: do not remove it if a later step fails, only the local copy
++    rollbackLocalFile = cleanup
++    if (thumbnailsSaved) unsavedThumbnails = []
++
+     await removeOldFiles({ video, files: oldWebVideoFiles, playlists: oldStreamingPlaylists })
+ 
+     const source = await createVideoSource({
+@@ -207,7 +234,6 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+       createdAt: inputFileUpdatedAt
+     })
+ 
+-    await regenerateLocalVideoThumbnailsFromVideoIfNeeded(video, res.locals.ffprobe, localPath ?? ffmpegInput)
+     await video.VideoChannel.setAsUpdated()
+ 
+     await addVideoJobsAfterUpload(video, videoFile.withVideoOrPlaylist(video))
+@@ -225,10 +251,23 @@ async function doReplaceVideoSourceResumable (req: express.Request, res: express
+     await rollbackLocalFile?.()
+     throw err
+   } finally {
++    await removeThumbnailFiles(unsavedThumbnails)
++
+     videoFileMutexReleaser?.()
+   }
+ }
+ 
++// Never throws
++async function removeThumbnailFiles (thumbnails: MThumbnail[]) {
++  for (const thumbnail of thumbnails) {
++    try {
++      await thumbnail.removeFile()
++    } catch (err) {
++      logger.error('Cannot remove unused thumbnail file %s.', thumbnail.filename, { err })
++    }
++  }
++}
++
+ async function addVideoJobsAfterUpload (video: MVideoFull, videoFile: MVideoFile) {
+   const jobs: (CreateJobTypeAndPayload & CreateJobOptions)[] = [
+     {
+-- 
+2.43.0
+
